@@ -1,0 +1,260 @@
+#include <omp.h>
+#include <iostream>
+#include <vector>
+#include <array>
+#include <random>
+#include <cstdint>
+#include <fstream>
+#include <algorithm>
+#include <chrono>
+#include <atomic>
+
+constexpr int MAX_N = 32;
+struct Edge { int u, v; };
+std::atomic<int> GLOBAL_RECORD_E{999999};
+
+class HybridRamsey334Solver {
+public:
+    int n, tid;
+    uint32_t adj[MAX_N]{};
+    int edge_color[MAX_N][MAX_N]{};
+    std::vector<std::vector<Edge>> orbits;
+    std::mt19937 rng;
+
+    HybridRamsey334Solver(int vertices, int thread_id, uint32_t seed)
+        : n(vertices), tid(thread_id), rng(seed) {
+        build_orbits();
+        for (const auto& orb : orbits) {
+            int c = rng() % 3;
+            for (const auto& e : orb) set_edge(e.u, e.v, c);
+        }
+    }
+
+    void build_orbits() {
+        orbits.clear();
+        if (n == 30) {
+            int p = 15;
+            for (int b = 0; b < 2; ++b) {
+                for (int d = 1; d <= p / 2; ++d) {
+                    std::vector<Edge> orb;
+                    for (int x = 0; x < p; ++x) orb.push_back({b * p + x, b * p + (x + d) % p});
+                    orbits.push_back(orb);
+                }
+            }
+            for (int d = 0; d < p; ++d) {
+                std::vector<Edge> orb;
+                for (int x = 0; x < p; ++x) orb.push_back({x, p + (x + d) % p});
+                orbits.push_back(orb);
+            }
+        } else {
+            int p = 10;
+            for (int b = 0; b < 3; ++b) {
+                for (int d = 1; d <= p / 2; ++d) {
+                    std::vector<Edge> orb;
+                    for (int x = 0; x < p; ++x) orb.push_back({b * p + x, b * p + (x + d) % p});
+                    orbits.push_back(orb);
+                }
+            }
+            for (int b1 = 0; b1 < 3; ++b1) {
+                for (int b2 = b1 + 1; b2 < 3; ++b2) {
+                    for (int d = 0; d < p; ++d) {
+                        std::vector<Edge> orb;
+                        for (int x = 0; x < p; ++x) orb.push_back({b1 * p + x, b2 * p + (x + d) % p});
+                        orbits.push_back(orb);
+                    }
+                }
+            }
+            for (int b = 0; b < 3; ++b) {
+                std::vector<Edge> orb;
+                for (int x = 0; x < p; ++x) orb.push_back({b * p + x, 30});
+                orbits.push_back(orb);
+            }
+        }
+    }
+
+    inline void set_edge(int u, int v, int c) {
+        for (int k = 0; k < 3; ++k) {
+            adj[k][u] &= ~(1U << v);
+            adj[k][v] &= ~(1U << u);
+        }
+        adj[c][u] |= (1U << v);
+        adj[c][v] |= (1U << u);
+        edge_color[u][v] = edge_color[v][u] = c;
+    }
+
+    inline int count_edge_violations(int u, int v, int c) const {
+        uint32_t common = adj[c][u] & adj[c][v];
+        if (c == 0 || c == 1) {
+            return __builtin_popcount(common);
+        } else {
+            int k4_count = 0;
+            uint32_t mask = common;
+            while (mask) {
+                int w = __builtin_ctz(mask);
+                mask &= mask - 1;
+                k4_count += __builtin_popcount(adj[w] & mask);
+            }
+            return k4_count;
+        }
+    }
+
+    int full_energy() const {
+        int total_k3 = 0, total_k4 = 0;
+        for (int u = 0; u < n; ++u) {
+            for (int v = u + 1; v < n; ++v) {
+                int c = edge_color[u][v];
+                if (c == 0 || c == 1) total_k3 += count_edge_violations(u, v, c);
+                else total_k4 += count_edge_violations(u, v, 2);
+            }
+        }
+        return (total_k3 / 3) + (total_k4 / 6);
+    }
+
+    void save_witness(const std::string& filename) const {
+        std::ofstream out(filename);
+        for (int i = 0; i < n; ++i) {
+            for (int j = 0; j < n; ++j)
+                out << (i == j ? -1 : edge_color[i][j]) << (j + 1 == n ? "" : ",");
+            out << "\n";
+        }
+    }
+
+    void report_if_record(int e, int iter) {
+        int prev = GLOBAL_RECORD_E.load();
+        while (e < prev && !GLOBAL_RECORD_E.compare_exchange_weak(prev, e)) {}
+        if (e < prev) {
+            #pragma omp critical
+            {
+                std::cout << "[Поток " << tid << " | Шаг " << iter
+                          << "] НОВЫЙ МИНИМУМ ЭНЕРГИИ: " << e << "\n" << std::flush;
+                if (e == 0) {
+                    save_witness("witness_334.csv");
+                    std::cout << "[★] РЕШЕНИЕ НАЙДЕНО! Матрица сохранена в witness_334.csv\n" << std::flush;
+                } else if (e <= 5) {
+                    save_witness("best_N" + std::to_string(n) + "_E" + std::to_string(e) + ".csv");
+                }
+            }
+        }
+    }
+
+    void run_orbit_phase(int iters) {
+        int cur_e = full_energy();
+        int best_e = cur_e;
+        std::vector<std::array<int, 3>> tabu(orbits.size(), {0, 0, 0});
+
+        for (int iter = 1; iter <= iters; ++iter) {
+            if (GLOBAL_RECORD_E.load() == 0) return;
+            int best_o = -1, best_c = -1, best_new_e = 1e9;
+
+            for (size_t o = 0; o < orbits.size(); ++o) {
+                int old_c = edge_color[orbits[o].u][orbits[o].v];
+                for (int c = 0; c < 3; ++c) {
+                    if (c == old_c) continue;
+                    for (const auto& e : orbits[o]) set_edge(e.u, e.v, c);
+                    int e_val = full_energy();
+                    for (const auto& e : orbits[o]) set_edge(e.u, e.v, old_c);
+
+                    if (iter < tabu[o][c] && e_val >= best_e) continue;
+                    if (e_val < best_new_e) {
+                        best_new_e = e_val;
+                        best_o = static_cast<int>(o);
+                        best_c = c;
+                    }
+                }
+            }
+            if (best_o != -1) {
+                int prev_c = edge_color[orbits[best_o].u][orbits[best_o].v];
+                for (const auto& e : orbits[best_o]) set_edge(e.u, e.v, best_c);
+                cur_e = best_new_e;
+                tabu[best_o][prev_c] = iter + 8 + (rng() % 5);
+                if (cur_e < best_e) {
+                    best_e = cur_e;
+                    report_if_record(best_e, iter);
+                }
+            }
+        }
+    }
+
+    void run_free_phase(int max_iters) {
+        int cur_e = full_energy();
+        int best_e = cur_e;
+        int stagnation = 0;
+        int tabu[MAX_N][MAX_N]{};
+        auto t_start = std::chrono::steady_clock::now();
+
+        for (int iter = 1; iter <= max_iters; ++iter) {
+            if (GLOBAL_RECORD_E.load() == 0) return;
+
+            if (tid == 0 && iter % 25000 == 0) {
+                auto now = std::chrono::steady_clock::now();
+                double sec = std::chrono::duration<double>(now - t_start).count();
+                #pragma omp critical
+                {
+                    std::cout << "[Пульс] Шаг " << iter << " / " << max_iters
+                              << " | Скорость: " << static_cast<int>(iter / sec) << " шаг/сек"
+                              << " | Текущий рекорд: " << GLOBAL_RECORD_E.load() << "\n" << std::flush;
+                }
+            }
+
+            int best_u = -1, best_v = -1, best_c = -1, best_delta = 1e9;
+            double best_score = 1e18;
+
+            for (int u = 0; u < n; ++u) {
+                for (int v = u + 1; v < n; ++v) {
+                    int old_c = edge_color[u][v];
+                    int v_before = count_edge_violations(u, v, old_c);
+
+                    for (int c = 0; c < 3; ++c) {
+                        if (c == old_c) continue;
+                        set_edge(u, v, c);
+                        int v_after = count_edge_violations(u, v, c);
+                        set_edge(u, v, old_c);
+
+                        int delta = v_after - v_before;
+                        if (iter < tabu[u][v][c] && (cur_e + delta >= best_e)) continue;
+
+                        double noise = (stagnation > 200) ? ((rng() % 100) / 80.0) : 0.0;
+                        double sc = static_cast<double>(delta) - noise;
+                        if (sc < best_score) {
+                            best_score = sc;
+                            best_u = u; best_v = v; best_c = c;
+                            best_delta = delta;
+                        }
+                    }
+                }
+            }
+
+            if (best_u != -1) {
+                int prev_c = edge_color[best_u][best_v];
+                set_edge(best_u, best_v, best_c);
+                cur_e += best_delta;
+                tabu[best_u][best_v][prev_c] = iter + 15 + (rng() % 10);
+                if (cur_e < best_e) {
+                    best_e = cur_e;
+                    stagnation = 0;
+                    report_if_record(best_e, iter);
+                } else {
+                    stagnation++;
+                }
+            }
+            if (iter % 1000 == 0) cur_e = full_energy();
+        }
+    }
+};
+
+int main(int argc, char** argv) {
+    int n = (argc > 1) ? std::stoi(argv) : 30;
+    int free_iters = (argc > 2) ? std::stoi(argv) : 500000;
+    std::cout << "=== Старт поиска R(3,3,4) для N=" << n << " ===\n";
+
+    #pragma omp parallel
+    {
+        int tid = omp_get_thread_num();
+        HybridRamsey334Solver solver(n, tid, 2026 + tid * 97);
+        solver.run_orbit_phase(2000);
+        solver.run_free_phase(free_iters);
+    }
+
+    std::cout << "=== Поиск завершен. Итоговый минимум: " << GLOBAL_RECORD_E.load() << " ===\n";
+    return 0;
+}
